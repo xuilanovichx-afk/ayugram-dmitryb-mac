@@ -1,0 +1,337 @@
+diff --git a/ui/widgets/fields/input_field.cpp b/ui/widgets/fields/input_field.cpp
+index e41f8df..2389fe0 100644
+--- a/ui/widgets/fields/input_field.cpp
++++ b/ui/widgets/fields/input_field.cpp
+@@ -42,6 +42,10 @@
+ #include <QtWidgets/QTextEdit>
+ 
+ #include <crl/crl_async.h>
++#include <QtGui/QAbstractTextDocumentLayout>
++#include <QtCore/QPointer>
++#include <unordered_map>
++#include "ui/effects/animations.h"
+ 
+ namespace Ui {
+ namespace {
+@@ -2326,10 +2330,177 @@ void InputField::customEmojiRepaint() {
+ 	_inner->update();
+ }
+ 
++
++namespace RkTyping {
++// Плавная печать: новая буква стоит на месте и мягко проявляется (~0.38 с).
++// Отключается переменной окружения RK_PLAIN_TYPING=1.
++constexpr auto kDuration = crl::time(380);
++
++constexpr auto kCaretGlide = crl::time(110);
++constexpr auto kCaretBlink = crl::time(530);
++
++struct State {
++	std::vector<std::pair<int, crl::time>> fading; // позиция символа, время
++	Ui::Animations::Basic animation;
++	QRect caretTo;
++	double caretFromX = 0.;
++	double caretDrawnX = 0.;
++	crl::time caretAt = 0;
++	crl::time lastMove = 0;
++};
++
++[[nodiscard]] bool Disabled() {
++	static const auto result = !qEnvironmentVariableIsEmpty("RK_PLAIN_TYPING");
++	return result;
++}
++
++std::unordered_map<const void*, std::unique_ptr<State>> &Map() {
++	static auto map = std::unordered_map<const void*, std::unique_ptr<State>>();
++	return map;
++}
++
++void EnsureState(const void *key, QWidget *viewport, rpl::lifetime &lifetime) {
++	auto &state = Map()[key];
++	if (state) {
++		return;
++	}
++	state = std::make_unique<State>();
++	lifetime.add([key] { Map().erase(key); });
++	const auto weak = QPointer<QWidget>(viewport);
++	state->animation.init([key, weak] {
++		const auto i = Map().find(key);
++		if (i == Map().end()) {
++			return;
++		}
++		if (weak) {
++			weak->update();
++		}
++		const auto now = crl::now();
++		const auto st = i->second.get();
++		const auto fadingDone = ranges::none_of(st->fading, [&](const auto &v) {
++			return now - v.second < kDuration;
++		});
++		if (fadingDone && now - st->caretAt >= kCaretGlide) {
++			st->fading.clear();
++			st->animation.stop();
++		}
++	});
++}
++
++} // namespace RkTyping
++
+ void InputField::paintEventInner(QPaintEvent *e) {
+ 	_customEmojiRepaintScheduled = false;
+ 	paintQuotes(e);
+-	_inner->QTextEdit::paintEvent(e);
++	if (!RkTyping::Disabled() && !RkTyping::Map().count(this)) {
++		RkTyping::EnsureState(this, _inner->viewport(), lifetime());
++	}
++	auto &map = RkTyping::Map();
++	const auto found = map.find(this);
++	auto state = (found != map.end()) ? found->second.get() : nullptr;
++	const auto now = crl::now();
++	if (state) {
++		auto &f = state->fading;
++		f.erase(ranges::remove_if(f, [&](const auto &v) {
++			return now - v.second >= RkTyping::kDuration;
++		}), f.end());
++	}
++	if (!state) {
++		_inner->QTextEdit::paintEvent(e);
++	} else {
++		// Рисуем документ в отдельный слой и «стираем» новые символы
++		// пропорционально времени: так они проявляются на месте.
++		const auto viewport = _inner->viewport();
++		const auto ratio = viewport->devicePixelRatioF();
++		auto layer = QImage(
++			viewport->size() * ratio,
++			QImage::Format_ARGB32_Premultiplied);
++		layer.setDevicePixelRatio(ratio);
++		layer.fill(Qt::transparent);
++		const auto shift = QPoint(
++			_inner->horizontalScrollBar()->value(),
++			_inner->verticalScrollBar()->value());
++		{
++			auto lp = QPainter(&layer);
++			lp.translate(-shift);
++			auto ctx = QAbstractTextDocumentLayout::PaintContext();
++			ctx.palette = _inner->palette();
++			ctx.clip = QRectF(e->rect().translated(shift));
++			const auto cursor = _inner->textCursor();
++			ctx.cursorPosition = -1; // курсор рисуем сами (скольжение)
++			for (const auto &extra : _inner->extraSelections()) {
++				auto selection = QAbstractTextDocumentLayout::Selection();
++				selection.cursor = extra.cursor;
++				selection.format = extra.format;
++				ctx.selections.append(selection);
++			}
++			if (cursor.hasSelection()) {
++				auto selection = QAbstractTextDocumentLayout::Selection();
++				selection.cursor = cursor;
++				const auto group = _inner->hasFocus()
++					? QPalette::Active
++					: QPalette::Inactive;
++				selection.format.setBackground(
++					ctx.palette.brush(group, QPalette::Highlight));
++				selection.format.setForeground(
++					ctx.palette.brush(group, QPalette::HighlightedText));
++				ctx.selections.append(selection);
++			}
++			lp.setClipRect(ctx.clip);
++			_inner->document()->documentLayout()->draw(&lp, ctx);
++			lp.resetTransform();
++			lp.setClipping(false);
++			lp.setCompositionMode(QPainter::CompositionMode_DestinationOut);
++			const auto document = _inner->document();
++			for (const auto &[position, started] : state->fading) {
++				if (position < 0 || position + 1 > document->characterCount()) {
++					continue;
++				}
++				auto c = QTextCursor(document);
++				c.setPosition(position);
++				const auto a = _inner->cursorRect(c);
++				c.setPosition(position + 1);
++				const auto b = _inner->cursorRect(c);
++				const auto rect = (a.top() == b.top() && b.left() > a.left())
++					? QRect(a.left(), a.top(), b.left() - a.left(), a.height())
++					: QRect(a.left(), a.top(), std::max(a.height() / 2, 1), a.height());
++				const auto t = std::clamp(
++					(now - started) / double(RkTyping::kDuration),
++					0.,
++					1.);
++				const auto eased = t * t * (3. - 2. * t);
++				lp.fillRect(rect, QColor(0, 0, 0, int(255 * (1. - eased))));
++			}
++		}
++		auto vp = QPainter(viewport);
++		vp.drawImage(QPoint(), layer);
++		// свой курсор: плавно скользит к новой позиции, в простое мигает
++		const auto cr = _inner->cursorRect();
++		if (cr != state->caretTo) {
++			const auto sameLine = (cr.top() == state->caretTo.top());
++			state->caretFromX = sameLine ? state->caretDrawnX : double(cr.x());
++			state->caretTo = cr;
++			state->caretAt = now;
++			state->lastMove = now;
++			if (!state->animation.animating()) {
++				state->animation.start();
++			}
++		}
++		const auto t = std::clamp(
++			(now - state->caretAt) / double(RkTyping::kCaretGlide),
++			0.,
++			1.);
++		const auto k = 1. - (1. - t) * (1. - t);
++		state->caretDrawnX = state->caretFromX + (cr.x() - state->caretFromX) * k;
++		const auto blinkOn = ((now - state->lastMove) / RkTyping::kCaretBlink) % 2 == 0;
++		if (_inner->hasFocus()
++			&& !_inner->textCursor().hasSelection()
++			&& (blinkOn || t < 1.)) {
++			vp.fillRect(
++				QRectF(state->caretDrawnX, cr.y(), style::ConvertScale(2), cr.height()),
++				_st.textFg);
++		}
++	}
+ #ifndef QT_SPELLCHECK_UNDERLINE_FROM_CHROME
+ 	paintMisspelled(e);
+ #endif // !QT_SPELLCHECK_UNDERLINE_FROM_CHROME
+@@ -2853,6 +3024,9 @@ void InputField::paintSurrounding(
+ 		QRect clip,
+ 		float64 errorDegree,
+ 		float64 focusedDegree) {
++	if (property("rkTransparent").toBool()) {
++		return; // фон рисует родитель (таблетка поля ввода)
++	}
+ 	if (_st.borderRadius > 0) {
+ 		paintRoundSurrounding(p, clip, errorDegree, focusedDegree);
+ 	} else {
+@@ -3951,6 +4125,30 @@ void InputField::documentContentsChanged(
+ 		}
+ 	}
+ 
++	if (!RkTyping::Disabled()) {
++		RkTyping::EnsureState(this, _inner->viewport(), lifetime());
++		auto &state = RkTyping::Map()[this];
++		auto &f = state->fading;
++		// позиции после вставки/удаления сдвигаются
++		for (auto &[pos, started] : f) {
++			if (pos >= position + charsRemoved) {
++				pos += charsAdded - charsRemoved;
++			} else if (pos >= position) {
++				pos = -1;
++			}
++		}
++		f.erase(ranges::remove(f, -1, &std::pair<int, crl::time>::first), f.end());
++		if (charsAdded > 0 && charsAdded <= 3 && !_inputMethodCommit.has_value()) {
++			const auto now = crl::now();
++			for (auto k = 0; k != charsAdded; ++k) {
++				f.emplace_back(position + k, now);
++			}
++			if (!state->animation.animating()) {
++				state->animation.start();
++			}
++		}
++	}
++
+ 	const auto document = _inner->document();
+ 
+ 	// Qt bug workaround https://bugreports.qt.io/browse/QTBUG-49062
+diff --git a/ui/widgets/scroll_area.cpp b/ui/widgets/scroll_area.cpp
+index bf4af8e..bc22fc3 100644
+--- a/ui/widgets/scroll_area.cpp
++++ b/ui/widgets/scroll_area.cpp
+@@ -16,6 +16,8 @@
+ #include <QtGui/QGuiApplication>
+ #include <QtGui/QScreen>
+ #include <QtGui/QWindow>
++#include <unordered_map>
++#include "ui/effects/animations.h"
+ 
+ namespace Ui {
+ namespace {
+@@ -618,6 +620,32 @@ bool ScrollArea::eventFilter(QObject *obj, QEvent *e) {
+ 	return (obj == widget() && filterOutTouchEvent(e)) || result;
+ }
+ 
++
++namespace RkSmoothScroll {
++// Плавная прокрутка колёсиком мыши: щелчок плавно докручивает ленту (~220 мс).
++// Тачпад (есть фазы/пиксельная дельта) и Ctrl+колесо не трогаем.
++// Отключается переменной окружения RK_PLAIN_SCROLL=1.
++constexpr auto kDuration = crl::time(220);
++
++struct State {
++	double from = 0.;
++	double target = 0.;
++	crl::time started = 0;
++	Ui::Animations::Basic animation;
++};
++
++[[nodiscard]] bool Disabled() {
++	static const auto result = !qEnvironmentVariableIsEmpty("RK_PLAIN_SCROLL");
++	return result;
++}
++
++std::unordered_map<const void*, std::unique_ptr<State>> &Map() {
++	static auto map = std::unordered_map<const void*, std::unique_ptr<State>>();
++	return map;
++}
++
++} // namespace RkSmoothScroll
++
+ bool ScrollArea::viewportEvent(QEvent *e) {
+ 	if (filterOutTouchEvent(e)) {
+ 		return true;
+@@ -649,6 +677,55 @@ bool ScrollArea::viewportEvent(QEvent *e) {
+ 						phase);
+ 			}
+ 		}
++		if (!RkSmoothScroll::Disabled()
++			&& ev->phase() == Qt::NoScrollPhase
++			&& ev->pixelDelta().isNull()
++			&& ev->angleDelta().x() == 0
++			&& ev->angleDelta().y() != 0
++			&& !(ev->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier))
++			&& scrollTopMax() > 0) {
++			auto &state = RkSmoothScroll::Map()[this];
++			if (!state) {
++				state = std::make_unique<RkSmoothScroll::State>();
++				const auto raw = this;
++				QObject::connect(this, &QObject::destroyed, [raw] {
++					RkSmoothScroll::Map().erase(raw);
++				});
++				state->animation.init([raw] {
++					const auto i = RkSmoothScroll::Map().find(raw);
++					if (i == RkSmoothScroll::Map().end()) {
++						return;
++					}
++					const auto st = i->second.get();
++					const auto t = std::clamp(
++						(crl::now() - st->started) / double(RkSmoothScroll::kDuration),
++						0.,
++						1.);
++					const auto k = 1. - (1. - t) * (1. - t) * (1. - t);
++					raw->scrollToY(int(base::SafeRound(
++						st->from + (st->target - st->from) * k)));
++					if (t >= 1.) {
++						st->animation.stop();
++					}
++				});
++			}
++			const auto step = verticalScrollBar()->singleStep()
++				* QApplication::wheelScrollLines();
++			const auto base = state->animation.animating()
++				? state->target
++				: double(scrollTop());
++			state->from = double(scrollTop());
++			state->target = std::clamp(
++				base - ev->angleDelta().y() / 120. * step,
++				0.,
++				double(scrollTopMax()));
++			state->started = crl::now();
++			if (!state->animation.animating()) {
++				state->animation.start();
++			}
++			e->accept();
++			return true;
++		}
+ 	}
+ 	return QScrollArea::viewportEvent(e);
+ }

@@ -1,0 +1,117 @@
+name: macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['patches/**', '.github/workflows/mac.yml']
+
+concurrency:
+  group: mac
+  cancel-in-progress: true
+
+env:
+  AYUGRAM_SHA: 0f2a31bb420de98f331990432265b131b8d836b5
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 355
+    steps:
+      - name: Our patches
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: AyuGram source
+        uses: actions/checkout@v4
+        with:
+          repository: AyuGram/AyuGramDesktop
+          ref: ${{ env.AYUGRAM_SHA }}
+          submodules: recursive
+          path: tdesktop
+
+      - name: Apply patches
+        run: |
+          cd tdesktop && git apply --whitespace=nowarn ../ci/patches/ayugram.patch
+          cd Telegram/lib_ui && git apply --whitespace=nowarn ../../../ci/patches/lib_ui.patch
+
+      - name: Set up
+        run: |
+          brew install automake libtool meson nasm ninja pkg-config coreutils || true
+          sudo mdutil -a -i off || true
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          sudo sed -i '' '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/ -g//' /opt/homebrew/share/cmake/Modules/Compiler/GNU.cmake || true
+          df -h / ; sysctl -n hw.ncpu hw.memsize
+
+      - name: Restore libraries cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            Libraries
+            ThirdParty
+          key: mac-libs-${{ github.run_id }}
+          restore-keys: mac-libs-
+
+      - name: Libraries
+        id: libs
+        run: |
+          set +e
+          # ограничение по времени: недостроенное сохраняется в кэш, следующий запуск продолжит
+          gtimeout 230m ./tdesktop/Telegram/build/prepare/mac.sh skip-release silent
+          rc=$?
+          echo "prepare exit code: $rc"
+          if [ $rc -eq 0 ]; then echo "done=1" >> $GITHUB_OUTPUT; fi
+          exit 0
+
+      - name: Free up disk space
+        run: |
+          find Libraries '(' '(' ! '(' -name '*.a' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -perm +111 ')' -type f ')' -o -empty ')' -delete || true
+          du -sh Libraries ThirdParty || true
+
+      - name: Save libraries cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            Libraries
+            ThirdParty
+          key: mac-libs-${{ github.run_id }}
+
+      - name: Libraries not finished
+        if: steps.libs.outputs.done != '1'
+        run: |
+          echo "::error::Библиотеки собраны не полностью (лимит времени). Кэш сохранён — запустите workflow ещё раз."
+          exit 1
+
+      - name: Build AyuGram
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          cd tdesktop/Telegram
+          ./configure.sh \
+            -D CMAKE_CONFIGURATION_TYPES=Release \
+            -D CMAKE_OSX_ARCHITECTURES=arm64 \
+            -D CMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON \
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON \
+            -D TDESKTOP_API_ID="$API_ID" \
+            -D TDESKTOP_API_HASH="$API_HASH"
+          cmake --build ../out --config Release --parallel 3
+
+      - name: Pack
+        run: |
+          cd tdesktop/out/Release
+          ls
+          APP=$(ls -d *.app | head -1)
+          codesign --force --deep -s - "$APP"
+          ditto -c -k --keepParent "$APP" "$GITHUB_WORKSPACE/AyuGram-macos-arm64.zip"
+          ls -la "$GITHUB_WORKSPACE/AyuGram-macos-arm64.zip"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuGram-macos-arm64
+          path: AyuGram-macos-arm64.zip
+          retention-days: 14
