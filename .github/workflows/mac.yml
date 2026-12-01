@@ -105,6 +105,14 @@ jobs:
           cd tdesktop/out/Release
           ls
           APP=$(ls -d *.app | head -1)
+          # иконка: .icon (Icon Composer) понимает только Xcode 26 - кладём .icns из PNG-набора
+          RES="$APP/Contents/Resources"
+          if [ ! -f "$RES/AppIcon-Default.icns" ] && [ ! -f "$RES/Assets.car" ]; then
+            iconutil -c icns "$GITHUB_WORKSPACE/tdesktop/Telegram/Telegram/Images.xcassets/Icon.iconset" -o "$RES/AppIcon-Default.icns"
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleIconName" "$APP/Contents/Info.plist" || true
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile AppIcon-Default" "$APP/Contents/Info.plist"
+          fi
+          ls -la "$RES"
           codesign --force --deep -s - "$APP"
           ditto -c -k --keepParent "$APP" "$GITHUB_WORKSPACE/AyuGram-macos-arm64.zip"
           ls -la "$GITHUB_WORKSPACE/AyuGram-macos-arm64.zip"
