@@ -58,7 +58,7 @@ jobs:
         run: |
           set +e
           # ограничение по времени: недостроенное сохраняется в кэш, следующий запуск продолжит
-          gtimeout 230m ./tdesktop/Telegram/build/prepare/mac.sh skip-release silent
+          gtimeout 230m ./tdesktop/Telegram/build/prepare/mac.sh silent
           rc=$?
           echo "prepare exit code: $rc"
           if [ $rc -eq 0 ]; then echo "done=1" >> $GITHUB_OUTPUT; fi
